@@ -1,0 +1,580 @@
+// ==========================================
+ {
+DADOS DA ESTRATEGIA PROFITPRO:
+RENKO:
+LOSS: 15
+STOP OFFSET: 50
+TRAINLLINGSTOP:
+DISPARO: 18
+DISTANCIA: 9
+FREQUENCIA: 2
+}
+// CanalTravadoA (GERANTSL) + IA Adaptativa – VERSÃO AUTÔNOMA (corrigida)
+// ------------------------------------------
+// - Opera SOMENTE após rompimento confirmado (2 blocos) de CANAL TRAVADO
+// - Canal TRAVADO congela limites (MaxFixo/MinFixo) até confirmar rompimento
+// - Destrava apenas após confirmação (nunca intrabar)
+// - Não opera dentro da ZONA NEUTRA
+// - Filtro de força: corpo médio (ticks)
+// - Anti-reentrada: EmSinalAtivo (libera ao voltar para dentro do canal)
+// - Linhas TRAVADAS: brancas e finas                                 a
+// - IA interna escolhe A01..A07 automaticamente
+// - 100% autônomo (sem inputs visíveis)
+// ==========================================
+ 
+// ================== CONSTANTES ==================
+Const
+  // --- Estrutura de Candle ---
+  MinProporcaoCorpo = 0.55;
+  MaxProporcaoPavio  = 0.45;
+  LookbackEstrutura  = 20;
+  LookbackLateral    = 50;
+  LimiarLateralPts   = 90;
+  PeriodoMME         = 9;
+  MultCandleLongo    = 2.0;
+  CandlesNormalizacao = 3;
+  
+  // --- Reteste no Canal (Opção 2) ---
+	RetesteDentroTicks   = 3;    // quantos ticks precisa voltar p/ dentro do canal p/ validar o reteste
+	RetesteMaxDeepTicks  = 8;    // profundidade máxima do reteste (evita perder estrutura)
+	RetesteTimeoutBars   = 7;    // expira o setup se não confirmar até X barras
+	ReBreakBufferTicks   = 2;    // folga para o re-rompimento após retestar
+
+
+  // --- Coloração / Média ---
+  Media2 = 70;
+
+  // --- Canal Inteligente ---
+  CanalPeriodos = 10;
+  InsideRangeMaxPts = 120;
+  FatorZonaNeutra = 0.50;
+  MostrarLinhasCanal = True;
+  EspLinhas = 1;
+  CorResistencia = clGreen;
+  CorSuporte = clGreen;
+
+  // --- Execução ---
+  CooldownBarras = 15;
+  FecharNoCanal = True;
+
+  // --- Ajustes gerais ---
+  BufferMediaTicks = 0;
+  ATRPeriodo = 14;
+  ATRminTicks = 0;
+
+  // --- Filtro de força estrutural ---
+  MinCorpoMedioTicks = 3.5;
+
+  // --- Segurança padrão GERANTSL ---
+  ContaPadrao = "PRACTICE";
+  DelayExecucao = 0.700;
+
+// ================= VARIÁVEIS ================
+Var
+  Corpo, PavioSup, PavioInf, ProporcaoCorpo : Float;
+  vCor : Integer;
+  vMedia2 : Float;
+
+  MaxHoje, MinHoje, MaxFixo, MinFixo, CanalPts, Tick : Float;
+  CanalEstreito, CanalTravado : Boolean;
+  CanalSuperior, CanalInferior, ZonaNeutraSup, ZonaNeutraInf : Float;
+  ZNmin, ZNmax : Float;
+  CanalSuperiorAnt, CanalInferiorAnt : Float;
+  InicioLinha, FimLinha : Integer;
+  JanelaEfetiva : Integer;
+  PendenteDestravar : Boolean;
+
+  UltimoBarOper : Integer;
+  BarsHoje : Integer;
+
+  RompeuCanalAlta, RompeuCanalBaixa : Boolean;
+  PodeOperar, MercadoFraco, EmSinalAtivo : Boolean;
+
+  CorpoMedio, ForcaMedia : Float;
+  CorTexto : Integer;
+  RangeLateral : Float;
+  MercadoLateral : Boolean;
+
+  // -------- IA ADAPTATIVA --------
+  CanalPeriodos_S, CooldownBarras_S : Integer;
+  InsideRangeMaxPts_S, FatorZonaNeutra_S, MinCorpoMedioTicks_S : Float;
+
+  i, Dir, DirAnt, ReversoesUltN, NJanelaRev : Integer;
+  Incl_MME_Long : Float;
+
+  SetAtual, SetCandidato, CtrCenario, CtrNecessario : Integer;
+  NomeSetAtual : String;
+  
+  // Estado do reteste
+  AguardandoReteste   : Boolean;
+  DirecaoRomp         : Integer;   // +1 rompimento p/ cima, -1 p/ baixo
+  BarraInicioSetup    : Integer;
+  RetesteValidado     : Boolean;
+
+
+// ================== INÍCIO ==================
+Begin
+Tick := MinPriceIncrement;
+PodeOperar := True;
+
+// ---------- Reset diário ----------
+If (CurrentBar = 0) or (Date <> Date[1]) Then
+begin
+  BarsHoje := 0;
+  CanalTravado := False;
+  PendenteDestravar := False;
+  EmSinalAtivo := False;
+
+  MaxHoje := Maxima; MinHoje := Minima;
+  CanalSuperior := MaxHoje; CanalInferior := MinHoje;
+  CanalSuperiorAnt := CanalSuperior; CanalInferiorAnt := CanalInferior;
+
+  MaxFixo := MaxHoje;
+  MinFixo := MinHoje;
+  UltimoBarOper := -100000;
+
+  // IA inicial
+  SetAtual := 1;
+  SetCandidato := 1;
+  CtrCenario := 0;
+  CtrNecessario := 5;
+  NomeSetAtual := "A01 Tendencial";
+end
+else
+  BarsHoje := BarsHoje + 1;
+
+// ---------- Estrutura / Cor ----------
+Corpo := Abs(Fechamento - Abertura);
+PavioSup := Maxima - Max(Abertura, Fechamento);
+PavioInf := Min(Abertura, Fechamento) - Minima;
+
+If (Maxima - Minima) > 0 Then
+  ProporcaoCorpo := Corpo / (Maxima - Minima)
+Else
+  ProporcaoCorpo := 0;
+
+vMedia2 := MediaExp(Media2, Fechamento);
+
+If Fechamento > vMedia2 Then vCor := RGB(0,255,0)
+Else If Fechamento < vMedia2 Then vCor := RGB(255,0,0)
+Else vCor := RGB(100,149,237);
+
+PaintBar(vCor);
+Plot(vMedia2); SetPlotColor(1, RGB(0,200,0));
+
+// ======================================================
+//                IA: DETECÇÃO DE CENÁRIO
+// ======================================================
+NJanelaRev := 20;
+ReversoesUltN := 0;
+DirAnt := 0;
+
+If CurrentBar >= NJanelaRev then
+begin
+  For i := 1 to NJanelaRev do
+  begin
+    If Fechamento[i] > Fechamento[i+1] then Dir := +1
+    else If Fechamento[i] < Fechamento[i+1] then Dir := -1
+    else Dir := 0;
+
+    If (i > 1) and (Dir <> 0) and (DirAnt <> 0) and (Dir <> DirAnt) then
+       ReversoesUltN := ReversoesUltN + 1;
+
+    DirAnt := Dir;
+  end;
+end;
+
+If CurrentBar > 5 then
+  Incl_MME_Long := vMedia2 - vMedia2[5]
+Else
+  Incl_MME_Long := 0;
+
+// Amplitude local p/ identificar compressão
+RangeLateral := Highest(Maxima, 10) - Lowest(Minima, 10);
+MercadoLateral := (RangeLateral <= (LimiarLateralPts * Tick));
+
+// Heurística de classificação (sem 'between')
+If (Abs(Incl_MME_Long) > 4 * Tick) and (ReversoesUltN <= 4) then
+   SetCandidato := 1 // A01 Tendencial
+Else If MercadoLateral and (ReversoesUltN >= 8) then
+   SetCandidato := 3 // A03 Lateral Travada
+Else If (Abs(Incl_MME_Long) > 2 * Tick) and (ReversoesUltN >= 6) and (ReversoesUltN <= 9) then
+   SetCandidato := 6 // A06 Lateral Direcional
+Else If (ReversoesUltN >= 10) then
+   SetCandidato := 7 // A07 Micro Reversões
+Else If (Abs(Incl_MME_Long) > 2.5 * Tick) and (ReversoesUltN >= 5) then
+   SetCandidato := 2 // A02 Reversão Ampla
+Else
+   SetCandidato := 4; // A04 Breakout pós-congestão
+
+// Debounce (evita troca rápida)
+If SetCandidato = SetAtual then
+  CtrCenario := 0
+Else
+begin
+  CtrCenario := CtrCenario + 1;
+  If CtrCenario >= CtrNecessario then
+  begin
+    SetAtual := SetCandidato;
+    CtrCenario := 0;
+  end;
+end;
+
+// ======================================================
+//        IA: APLICA PARÂMETROS DO CONJUNTO ATUAL
+//    (substitui 'Case of' por If/Else If/Else)
+// ======================================================
+If SetAtual = 1 then
+begin
+  CanalPeriodos_S := 14;
+  InsideRangeMaxPts_S := 450;
+  FatorZonaNeutra_S := 0.45;
+  MinCorpoMedioTicks_S := 4;
+  CooldownBarras_S := 8;
+  NomeSetAtual := "A01"; // Tendencial
+end
+Else If SetAtual = 2 then
+begin
+  CanalPeriodos_S := 12;
+  InsideRangeMaxPts_S := 350;
+  FatorZonaNeutra_S := 0.55;
+  MinCorpoMedioTicks_S := 3;
+  CooldownBarras_S := 8;
+  NomeSetAtual := "A02"; // Reversao
+end
+Else If SetAtual = 3 then
+begin
+  CanalPeriodos_S := 15;
+  InsideRangeMaxPts_S := 300;
+  FatorZonaNeutra_S := 0.65;
+  MinCorpoMedioTicks_S := 2;
+  CooldownBarras_S := 8;
+  NomeSetAtual := "A03";    // Lateral Travada
+end
+Else If SetAtual = 4 then
+begin
+  CanalPeriodos_S := 10;
+  InsideRangeMaxPts_S := 320;
+  FatorZonaNeutra_S := 0.70;
+  MinCorpoMedioTicks_S := 3;
+  CooldownBarras_S := 8;
+  NomeSetAtual := "A04";        // Breakout
+end
+Else If SetAtual = 5 then
+begin
+  CanalPeriodos_S := 15;
+  InsideRangeMaxPts_S := 280;
+  FatorZonaNeutra_S := 0.45;
+  MinCorpoMedioTicks_S := 4;
+  CooldownBarras_S := 8;
+  NomeSetAtual := "A05";       // Exaustao
+end
+Else If SetAtual = 6 then
+begin
+  CanalPeriodos_S := 12;
+  InsideRangeMaxPts_S := 360;
+  FatorZonaNeutra_S := 0.60;
+  MinCorpoMedioTicks_S := 3;
+  CooldownBarras_S := 8;
+  NomeSetAtual := "A06";  // Lateral Dir
+end
+Else If SetAtual = 7 then
+begin
+  CanalPeriodos_S := 8;
+  InsideRangeMaxPts_S := 300;
+  FatorZonaNeutra_S := 0.40;
+  MinCorpoMedioTicks_S := 2;
+  CooldownBarras_S := 8;
+  NomeSetAtual := "A07";        // MicroRev
+end
+Else
+begin
+  CanalPeriodos_S := 10;
+  InsideRangeMaxPts_S := 400;
+  FatorZonaNeutra_S := 0.55;
+  MinCorpoMedioTicks_S := 3;
+  CooldownBarras_S := 8;
+  NomeSetAtual := "Axx";     // Default
+end;
+
+// Mostra conjunto ativo no gráfico
+PlotText(NomeSetAtual, clYellow, 0, 8, Maxima + 6*Tick);
+
+// ======================================================
+//       LÓGICA DE CANAL TRAVADO + ENTRADAS (original)
+// ======================================================
+
+// Guardar limites anteriores
+CanalSuperiorAnt := CanalSuperior;
+CanalInferiorAnt := CanalInferior;
+
+// Atualização do canal
+JanelaEfetiva := Min(CanalPeriodos_S, BarsHoje + 1);
+CanalPts := Highest(Maxima, JanelaEfetiva) - Lowest(Minima, JanelaEfetiva);
+CanalEstreito := (CanalPts <= InsideRangeMaxPts_S * Tick);
+
+If not CanalTravado then
+begin
+  MaxHoje := Highest(Maxima, JanelaEfetiva);
+  MinHoje := Lowest(Minima, JanelaEfetiva);
+  If (BarsHoje >= 10) and CanalEstreito then
+  begin
+    CanalTravado := True;
+    MaxFixo := MaxHoje;
+    MinFixo := MinHoje;
+    PendenteDestravar := False;
+  end;
+end;
+
+If CanalTravado then
+begin
+  CanalSuperior := MaxFixo;
+  CanalInferior := MinFixo;
+end
+Else
+begin
+  CanalSuperior := MaxHoje;
+  CanalInferior := MinHoje;
+end;
+
+ZonaNeutraSup := CanalInferior + (CanalSuperior - CanalInferior) * (1 - FatorZonaNeutra_S) / 2;
+ZonaNeutraInf := CanalSuperior - (CanalSuperior - CanalInferior) * (1 - FatorZonaNeutra_S) / 2;
+
+If ZonaNeutraSup > ZonaNeutraInf then
+begin ZNmin := ZonaNeutraInf; ZNmax := ZonaNeutraSup; end
+Else
+begin ZNmin := ZonaNeutraSup; ZNmax := ZonaNeutraInf; end;
+
+If MostrarLinhasCanal then
+begin
+  InicioLinha := 0; FimLinha := CurrentBar;
+  HorizontalLineCustom(CanalSuperior, clWhite, EspLinhas, psSolid,
+                       "Resistência TRAVADA", 8, tpTopRight, InicioLinha, FimLinha, 1);
+  HorizontalLineCustom(CanalInferior, clWhite, EspLinhas, psSolid,
+                       "Suporte TRAVADO",     8, tpBottomRight, InicioLinha, FimLinha, 1);
+end;
+
+// ================== BLOQUEIOS ==================
+PodeOperar := True;
+
+// Zona neutra
+If (FatorZonaNeutra_S >= 1) then
+begin
+  If (Fechamento <= CanalSuperior) and (Fechamento >= CanalInferior) then
+  begin
+    PaintBar(RGB(160,160,160));
+    If FecharNoCanal and HasPosition then ClosePosition;
+    PodeOperar := False;
+  end;
+end
+Else
+begin
+  If (Fechamento > ZNmin) and (Fechamento < ZNmax) then
+  begin
+    PaintBar(RGB(160,160,160));
+    If FecharNoCanal and HasPosition then ClosePosition;
+    PodeOperar := False;
+  end;
+end;
+
+// Filtro de força estrutural
+CorpoMedio := Averan(Abs(Fechamento - Abertura), 10) / Tick;
+MercadoFraco := (CorpoMedio < MinCorpoMedioTicks_S);
+If MercadoFraco then
+begin
+  PaintBar(RGB(128,128,128));
+  PodeOperar := False;
+end;
+
+/// ================== CONFIRMAÇÃO + RETESTE NO CANAL ==================
+// Regras: 1) detectar rompimento do canal TRAVADO; 2) exigir reteste dentro do canal;
+//         3) exigir re-rompimento p/ entrar; 4) cancelar por timeout/invalid.
+// Obs: canal fica TRAVADO enquanto o setup está "vivo" (só destrava após a entrada).
+
+// Inicialização de segurança
+if (CurrentBar = 0) or (Date <> Date[1]) then
+begin
+  AguardandoReteste := False;
+  DirecaoRomp       := 0;
+  BarraInicioSetup  := 0;
+  RetesteValidado   := False;
+end;
+
+// 1) Disparo inicial: detecta o rompimento (2 blocos) e abre fase de "retetse"
+if (CurrentBar >= 1) and CanalTravado and (not AguardandoReteste) then
+begin
+  // Rompimento UP ou DOWN (mesma regra anterior de 2 blocos)
+  RompeuCanalAlta  := (Fechamento[1] > CanalSuperior - Tick) and (Fechamento > CanalSuperior - Tick);
+  RompeuCanalBaixa := (Fechamento[1] < CanalInferior + Tick) and (Fechamento < CanalInferior + Tick);
+
+  if RompeuCanalAlta then
+  begin
+    AguardandoReteste := True;
+    DirecaoRomp       := +1;
+    BarraInicioSetup  := CurrentBar;
+    RetesteValidado   := False;
+    // Mantém canal travado (não mexe em PendenteDestravar aqui)
+  end
+  else if RompeuCanalBaixa then
+  begin
+    AguardandoReteste := True;
+    DirecaoRomp       := -1;
+    BarraInicioSetup  := CurrentBar;
+    RetesteValidado   := False;
+  end;
+end;
+
+// 2) Validação do RE-TESTE: preço precisa voltar "X ticks" p/ DENTRO do canal, sem aprofundar demais
+if AguardandoReteste and (not RetesteValidado) then
+begin
+  if DirecaoRomp = +1 then
+  begin
+    // tem que voltar pelo menos RetesteDentroTicks para DENTRO do canal (abaixo da resistência)
+    if (Fechamento <= CanalSuperior - RetesteDentroTicks*Tick) then
+    begin
+      // mas não pode aprofundar demais (proteção de estrutura)
+      if (Fechamento >= CanalSuperior - RetesteMaxDeepTicks*Tick) then
+        RetesteValidado := True
+      else
+      begin
+        // reteste “profundo demais”: invalida
+        AguardandoReteste := False; DirecaoRomp := 0; RetesteValidado := False;
+      end;
+    end;
+  end
+  else if DirecaoRomp = -1 then
+  begin
+    // tem que voltar pelo menos RetesteDentroTicks para DENTRO do canal (acima do suporte)
+    if (Fechamento >= CanalInferior + RetesteDentroTicks*Tick) then
+    begin
+      if (Fechamento <= CanalInferior + RetesteMaxDeepTicks*Tick) then
+        RetesteValidado := True
+      else
+      begin
+        AguardandoReteste := False; DirecaoRomp := 0; RetesteValidado := False;
+      end;
+    end;
+  end;
+end;
+
+// 3) Re-ROMPIMENTO após o reteste: só entra aqui (e só se puder operar)
+if PodeOperar and AguardandoReteste and RetesteValidado then
+begin
+  if (DirecaoRomp = +1) and
+     ( ( (vCor = RGB(0,255,0)) or (Fechamento > vMedia2) )
+       and (Fechamento >= CanalSuperior + ReBreakBufferTicks*Tick)
+       and (not EmSinalAtivo)
+       and (CurrentBar > UltimoBarOper + CooldownBarras_S) ) then
+  begin
+    // COMPRA
+    if IsSold then ClosePosition;
+    if not IsBought then
+    begin
+      BuyAtMarket;
+      UltimoBarOper     := CurrentBar;
+      EmSinalAtivo      := True;
+      // agora pode destravar o canal para permitir formar o próximo
+      CanalTravado      := False;
+      PendenteDestravar := False;
+      // reseta estado do setup
+      AguardandoReteste := False; DirecaoRomp := 0; RetesteValidado := False;
+    end;
+  end
+  else if (DirecaoRomp = -1) and
+          ( ( (vCor = RGB(255,0,0)) or (Fechamento < vMedia2) )
+            and (Fechamento <= CanalInferior - ReBreakBufferTicks*Tick)
+            and (not EmSinalAtivo)
+            and (CurrentBar > UltimoBarOper + CooldownBarras_S) ) then
+  begin
+    // VENDA
+    if IsBought then ClosePosition;
+    if not IsSold then
+    begin
+      SellShortAtMarket;
+      UltimoBarOper     := CurrentBar;
+      EmSinalAtivo      := True;
+      CanalTravado      := False;
+      PendenteDestravar := False;
+      AguardandoReteste := False; DirecaoRomp := 0; RetesteValidado := False;
+    end;
+  end;
+end;
+
+// 4) Cancelamentos do setup: timeout ou cruzamento oposto do canal
+if AguardandoReteste then
+begin
+  // Timeout
+  if (CurrentBar - BarraInicioSetup) > RetesteTimeoutBars then
+  begin
+    AguardandoReteste := False; DirecaoRomp := 0; RetesteValidado := False;
+  end;
+
+  // Cruzou o lado oposto do canal -> invalida
+  if (DirecaoRomp = +1) and (Fechamento < CanalInferior) then
+  begin
+    AguardandoReteste := False; DirecaoRomp := 0; RetesteValidado := False;
+  end
+  else if (DirecaoRomp = -1) and (Fechamento > CanalSuperior) then
+  begin
+    AguardandoReteste := False; DirecaoRomp := 0; RetesteValidado := False;
+  end;
+end;
+
+// Libera novas entradas quando o preço volta para dentro do canal
+if (Fechamento < CanalSuperior) and (Fechamento > CanalInferior) then
+  EmSinalAtivo := False;
+
+
+// ================== ENTRADAS ==================
+If PodeOperar then
+begin
+  // COMPRA
+  If CanalTravado
+     and ( (vCor = RGB(0,255,0)) or (Fechamento > vMedia2) )
+     and RompeuCanalAlta
+     and (not EmSinalAtivo)
+     and (CurrentBar > UltimoBarOper + CooldownBarras_S) then
+  begin
+    If IsSold then ClosePosition;
+    If not IsBought then
+    begin
+      BuyAtMarket;
+      UltimoBarOper := CurrentBar;
+      EmSinalAtivo := True;
+    end;
+  end;
+
+  // VENDA
+  If CanalTravado
+     and ( (vCor = RGB(255,0,0)) or (Fechamento < vMedia2) )
+     and RompeuCanalBaixa
+     and (not EmSinalAtivo)
+     and (CurrentBar > UltimoBarOper + CooldownBarras_S) then
+  begin
+    If IsBought then ClosePosition;
+    If not IsSold then
+    begin
+      SellShortAtMarket;
+      UltimoBarOper := CurrentBar;
+      EmSinalAtivo := True;
+    end;
+  end;
+
+  // Libera nova operação quando o preço retorna ao canal
+  If (Fechamento < CanalSuperior) and (Fechamento > CanalInferior) then
+    EmSinalAtivo := False;
+end;
+
+// ================== DESTRAVAR CANAL ==================
+If PendenteDestravar then
+begin
+  CanalTravado := False;
+  PendenteDestravar := False;
+end;
+
+// Indicador de força (visual simples)
+ForcaMedia := Averan(Abs(Fechamento - Abertura), 10) / Tick;
+If ForcaMedia >= MinCorpoMedioTicks_S then CorTexto := clLime Else CorTexto := clGray;
+PlotText(NomeSetAtual, CorTexto, 0, 8, Maxima + 5*Tick);
+
+End;
